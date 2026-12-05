@@ -47,7 +47,9 @@
  * Variables: CUEVAWEB_MODO=1, CUEVAWEB_CONECTAR_CLAVE (la misma en el panel), ML_CLIENT_ID/ML_CLIENT_SECRET y
  * MP_CLIENT_ID/MP_CLIENT_SECRET (las apps de CuevaWeb), BASE_URL (https://conectar.cuevaweb.com.ar), WFML_TOKEN_KEY,
  * MP_WEBHOOK_SECRET (la clave de los webhooks de la app de Mercado Pago: sin ella los avisos de pago se rechazan);
- * opcional: CUEVAWEB_MP_RENOVAR_DIAS (30).
+ * opcional: CUEVAWEB_MP_RENOVAR_DIAS (30) y CUEVAWEB_CUENTAS_COMPARTIDAS (04/12/2026): los dominios de las tiendas de un
+ * mismo dueño que usan la MISMA cuenta, separados por comas (otro grupo, con punto y coma). Sin ella, una cuenta va en una
+ * sola tienda.
  * Para los bancos: CUEVAWEB_ML_API_URL, CUEVAWEB_MP_API_URL, ML_AUTH_DOMAIN, MP_AUTH_DOMAIN, MP_TOKEN_URL (sólo valen
  * si son de esta máquina: localhost o 127.0.0.1), CUEVAWEB_AVISOS_CADA_MS y CUEVAWEB_RENOVAR_CADA_MS.
  */
@@ -205,14 +207,34 @@ async function conexionActiva(tiendaId, servicio) {
     const r = await query(`SELECT * FROM cuevaweb_conexiones WHERE tienda_id = $1 AND servicio = $2 AND estado = 'activa'`, [tiendaId, servicio]);
     return r.rows[0] || null;
 }
-async function otraTiendaCon(servicio, usuarioId, tiendaId) {
+/** (04/12/2026) ¿Las dos tiendas son del mismo grupo de CUEVAWEB_CUENTAS_COMPARTIDAS? */
+function compartenCuentas(urlA, urlB) {
+    const [a, b] = [dominioDe(urlA), dominioDe(urlB)];
+    return String(process.env.CUEVAWEB_CUENTAS_COMPARTIDAS || '').split(';')
+        .map((g) => g.split(',').map((d) => d.trim().toLowerCase()).filter(Boolean))
+        .some((g) => g.includes(a) && g.includes(b));
+}
+async function otraTiendaCon(servicio, usuarioId, tienda) {
     const r = await query(
         `SELECT t.nombre, t.url FROM cuevaweb_conexiones c JOIN cuevaweb_tiendas t ON t.id = c.tienda_id
-          WHERE c.servicio = $1 AND c.usuario_id = $2 AND c.estado = 'activa' AND c.tienda_id <> $3 AND t.baja IS NULL
-          LIMIT 1`,
-        [servicio, String(usuarioId), tiendaId]
+          WHERE c.servicio = $1 AND c.usuario_id = $2 AND c.estado = 'activa' AND c.tienda_id <> $3 AND t.baja IS NULL`,
+        [servicio, String(usuarioId), tienda.id]
     );
-    return r.rows[0] || null;
+    return r.rows.find((o) => !compartenCuentas(o.url, tienda.url)) || null;
+}
+/** (04/12/2026) El permiso nuevo de una cuenta, también en las demás conexiones de ESA cuenta (otra tienda del mismo dueño,
+ *  la de antes de volver a conectar): Mercado Libre sólo renueva con el último que dio, y la que se quedaba con el anterior
+ *  se desconectaba sola. A las de Mercado Pago se les avisa que hay un token nuevo. */
+async function pasarPermiso(servicio, usuarioId, p, salvoId = 0) {
+    const r = await query(
+        `UPDATE cuevaweb_conexiones
+            SET access_enc = $3, access_iv = $4, refresh_enc = $5, refresh_iv = $6, vence = $7, renovada = NOW(), error = NULL, error_en = NULL,
+                clave_publica = CASE WHEN $8 <> '' THEN $8 ELSE clave_publica END
+          WHERE servicio = $1 AND usuario_id = $2 AND produccion = $9 AND id <> $10 RETURNING tienda_id, estado`,
+        [servicio, String(usuarioId), p.access_enc, p.access_iv, p.refresh_enc, p.refresh_iv, p.vence, p.clave_publica, p.produccion, salvoId]
+    );
+    if (servicio !== 'mp') return;
+    for (const x of r.rows) if (x.estado === 'activa') await avisarTienda(x.tienda_id, 'cuevaweb', 'mp_token', 'mp', { vence: p.vence });
 }
 
 // ─────────────────────────────────────────────────────────────── Mercado Libre y Mercado Pago (el OAuth y los tokens)
@@ -314,13 +336,21 @@ async function canjear(servicio, code) {
 
 // de a una renovación por conexión (el de renovación de Mercado Libre sirve UNA vez: dos a la vez = una conexión muerta)
 const renovando = new Map();
+const renovandoCuenta = new Map();
 
 /** Renueva el token de una conexión (la fila fresca). Sin `forzar`, si otro ya lo renovó, devuelve ése. Con
  *  `evitarRepetir` (lo que piden las tiendas), uno renovado hace menos de 20 segundos tampoco se renueva otra vez: dos
  *  procesos de la tienda que reciben un 401 a la vez no gastan dos veces el permiso. */
 function renovar(conexion, { forzar = false, margenMs = 0, evitarRepetir = false } = {}) {
     if (renovando.has(conexion.id)) return renovando.get(conexion.id);
+    // (04/12/2026) y de a una por CUENTA: dos tiendas del mismo dueño comparten el permiso de renovación
+    const cuenta = `${conexion.servicio}:${conexion.usuario_id}`;
+    const anterior = renovandoCuenta.get(cuenta);
     const p = (async () => {
+        if (anterior) {
+            await anterior.catch(() => {});
+            evitarRepetir = true;
+        }
         const fila = (await query('SELECT * FROM cuevaweb_conexiones WHERE id = $1', [conexion.id])).rows[0];
         if (!fila) throw new Reconectar(`${NOMBRE[conexion.servicio]} se desconectó: hay que volver a conectar.`);
         const reciente = evitarRepetir && fila.renovada && Date.now() - new Date(fila.renovada).getTime() < 20_000;
@@ -355,9 +385,14 @@ function renovar(conexion, { forzar = false, margenMs = 0, evitarRepetir = false
             [fila.id, a.enc, a.iv, r.enc, r.iv, new Date(Date.now() + segundos * 1000).toISOString(),
                 String(t.datos.public_key || ''), typeof t.datos.live_mode === 'boolean' ? t.datos.live_mode : null]
         );
+        await pasarPermiso(fila.servicio, fila.usuario_id, nueva.rows[0], fila.id);
         return nueva.rows[0];
-    })().finally(() => renovando.delete(conexion.id));
+    })().finally(() => {
+        renovando.delete(conexion.id);
+        if (renovandoCuenta.get(cuenta) === p) renovandoCuenta.delete(cuenta);
+    });
     renovando.set(conexion.id, p);
+    renovandoCuenta.set(cuenta, p);
     return p;
 }
 
@@ -609,9 +644,12 @@ export async function renovarMercadoPagoPorVencer() {
         [conf().renovarDias]
     );
     let n = 0;
+    const cuentas = new Set(); // (04/12/2026) la de dos tiendas se renueva una vez (pasarPermiso les avisa a las demás)
     for (const c of r.rows) {
+        if (cuentas.has(`${c.usuario_id}:${c.produccion}`)) continue;
         try {
             const f = await renovar(c, { forzar: true });
+            cuentas.add(`${c.usuario_id}:${c.produccion}`);
             await avisarTienda(c.tienda_id, 'cuevaweb', 'mp_token', 'mp', { vence: f.vence });
             n++;
             console.log(`[cuevaweb] Mercado Pago renovado (tienda ${c.tienda_id}, vence ${new Date(f.vence).toISOString().slice(0, 10)}).`);
@@ -1027,12 +1065,15 @@ export function montarCuevaweb(app) {
         if (!code) return volver({ ok: false, error: `${NOMBRE[servicio]} no devolvió la autorización. Probá de nuevo.` });
         try {
             const x = await canjear(servicio, code);
-            const otra = await otraTiendaCon(servicio, x.usuario, t.id);
+            const a = cifrar(x.access);
+            const r = cifrar(x.refresh);
+            await pasarPermiso(servicio, x.usuario, {
+                access_enc: a.enc, access_iv: a.iv, refresh_enc: r.enc, refresh_iv: r.iv, vence: x.vence.toISOString(), clave_publica: x.clavePublica, produccion: x.produccion,
+            });
+            const otra = await otraTiendaCon(servicio, x.usuario, t);
             if (otra) {
                 return volver({ ok: false, error: `Esa cuenta de ${NOMBRE[servicio]} (${x.nombre || x.usuario}) ya está conectada a otra tienda de CuevaWeb. Desconectala allá primero, o conectá otra cuenta.` });
             }
-            const a = cifrar(x.access);
-            const r = cifrar(x.refresh);
             await tx(async (cl) => {
                 await cl.query(`DELETE FROM cuevaweb_conexiones WHERE tienda_id = $1 AND servicio = $2 AND estado = 'pendiente'`, [t.id, servicio]);
                 await cl.query(
@@ -1137,22 +1178,21 @@ export function montarCuevaweb(app) {
         }
         res.status(200).json({ ok: true }); // enseguida: Mercado Pago reintenta lo que tarda
         (async () => {
-            let tienda = null;
+            let tiendas = [];
             const porT = uno(q.t) ? await tiendaPorClaveId(uno(q.t)) : null;
-            if (porT && (await conexionActiva(porT.id, 'mp'))) tienda = porT;
+            if (porT && (await conexionActiva(porT.id, 'mp'))) tiendas = [porT.id];
             const usuario = b.user_id != null && /^\d{1,20}$/.test(String(b.user_id)) ? String(b.user_id) : '';
-            if (!tienda && usuario) {
+            if (!tiendas.length && usuario) {
                 const r = await query(
                     `SELECT c.tienda_id FROM cuevaweb_conexiones c JOIN cuevaweb_tiendas t ON t.id = c.tienda_id
-                      WHERE c.servicio = 'mp' AND c.estado = 'activa' AND c.usuario_id = $1 AND t.baja IS NULL LIMIT 1`,
+                      WHERE c.servicio = 'mp' AND c.estado = 'activa' AND c.usuario_id = $1 AND t.baja IS NULL`,
                     [usuario]
                 );
-                if (r.rowCount) tienda = { id: r.rows[0].tienda_id };
+                tiendas = r.rows.map((x) => x.tienda_id); // (04/12/2026) todas las de esa cuenta: la del pedido lo reconoce
             }
-            if (!tienda) return;
             // sólo lo que hace falta, revisado (la tienda lee el pago de Mercado Pago con su token: no le cree al aviso)
             const accion = typeof b.action === 'string' && /^[a-z_.]{1,40}$/i.test(b.action) ? b.action : undefined;
-            await avisarTienda(tienda.id, 'mp', tipo, dataId, {
+            for (const id of tiendas) await avisarTienda(id, 'mp', tipo, dataId, {
                 type: tipo, action: accion, data: { id: dataId },
                 user_id: usuario || undefined, live_mode: typeof b.live_mode === 'boolean' ? b.live_mode : undefined,
             });
@@ -1171,7 +1211,7 @@ export function montarCuevaweb(app) {
             if (!p || !p.nonce || !iguales(p.nonce, n) || new Date(p.conectada).getTime() < Date.now() - 60 * 60_000) {
                 return responder(res, 409, { ok: false, error: 'sin_pendiente', message: 'La conexión venció o se empezó en otro navegador: tocá el botón otra vez.' });
             }
-            const otra = await otraTiendaCon(servicio, p.usuario_id, req.tienda.id);
+            const otra = await otraTiendaCon(servicio, p.usuario_id, req.tienda);
             if (otra) return responder(res, 409, { ok: false, error: 'de_otra_tienda', message: `Esa cuenta de ${NOMBRE[servicio]} ya está conectada a otra tienda de CuevaWeb.` });
             const activa = await tx(async (cl) => {
                 await cl.query(`DELETE FROM cuevaweb_conexiones WHERE tienda_id = $1 AND servicio = $2 AND estado = 'activa'`, [req.tienda.id, servicio]);

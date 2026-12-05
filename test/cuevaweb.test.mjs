@@ -53,6 +53,9 @@
  *       de la tienda con lo que hay que escapar, escapados
  *   C20 Mercado Pago: otra cuenta («Los cobros nuevos van a caer en esta cuenta.») y de prueba («Es una cuenta de prueba:
  *       no cobra de verdad.»)
+ *   (04/12/2026)
+ *   C21 dos tiendas del mismo dueño con la MISMA cuenta (CUEVAWEB_CUENTAS_COMPARTIDAS): las dos conectan, la renovación de una
+ *       le sirve a la otra (también a la vez), el aviso les llega a las dos y desconectar una no toca la otra
  */
 import { LOGOS_CW } from '../cuevaweb-logos.js';
 import test from 'node:test';
@@ -506,10 +509,8 @@ test('el modo CuevaWeb de punta a punta', { skip: URL_DB ? false : 'sin DATABASE
             tokenMl = esteFallo.datos.access_token;
         });
 
-        // (13/11/2026, la confirmación) Después de C5 y C13: un OAuth nuevo le cambia los tokens al Mercado Libre de mentira
-        // (guarda uno solo) y la conexión de la tienda ya no se renovaría; de acá en adelante, Mercado Libre no se renueva.
         await t.test('C18 la misma cuenta otra vez: el aviso y «Cancelar (usar otra cuenta)»', async () => {
-            const activa = async () => (await db.query(`SELECT id, usuario_id, access_enc, refresh_enc, confirmada FROM cuevaweb_conexiones WHERE servicio = 'ml' AND estado = 'activa'`)).rows;
+            const activa = async () => (await db.query(`SELECT id, usuario_id, confirmada FROM cuevaweb_conexiones WHERE servicio = 'ml' AND estado = 'activa'`)).rows;
             const antes = await activa();
             assert.equal(antes.length, 1);
             // una pantalla que el dueño deja abierta… y vuelve a tocar el botón: otra vuelta, otra pendiente
@@ -539,6 +540,9 @@ test('el modo CuevaWeb de punta a punta', { skip: URL_DB ? false : 'sin DATABASE
             assert.match(otra.html, /La confirmación venció o ya se usó/);
             assert.equal((await pedir('POST', '/cuevaweb/v1/confirmar', { clave: CLAVE_A, tienda: CLAVE_A, cuerpo: { servicio: 'ml', n } })).status, 409);
             assert.deepEqual(await activa(), antes);
+            // (04/12/2026) Mercado Libre ya había cambiado el permiso al autorizar: cancelar no desconecta la de antes
+            const sigue = await pedir('GET', '/cuevaweb/v1/ml/token', { clave: CLAVE_A, tienda: CLAVE_A });
+            assert.equal(sigue.datos.access_token, F.ml.access);
         });
 
         await t.test('C19 otra cuenta de Mercado Libre: el aviso, y lo de afuera escapado (un apodo con <script>)', async () => {
@@ -807,6 +811,52 @@ test('el modo CuevaWeb de punta a punta', { skip: URL_DB ? false : 'sin DATABASE
             assert.equal(sinClave.status, 401);
             assert.equal(sinClave.datos.error, 'sin_clave');
             assert.match(central.log, /falta MP_WEBHOOK_SECRET/);
+        });
+
+        await t.test('C21 dos tiendas del mismo dueño, con la misma cuenta', async () => {
+            await apagarCentral();
+            central = arrancarCentral({ CUEVAWEB_MODO: '1', CUEVAWEB_CUENTAS_COMPARTIDAS: 'otra.com,una.com; 127.0.0.1:3044, 127.0.0.1:3049' });
+            await hastaQueConteste();
+            const alta = (id, url, clave) => pedir('PUT', `/cuevaweb/panel/tiendas/${id}`, { clave: CLAVE_PANEL, cuerpo: { url, clave, nombre: id } });
+            assert.equal((await alta('tiendaA', TIENDA, CLAVE_A)).status, 200);
+            assert.equal((await alta('tiendaB', 'http://127.0.0.1:3049', CLAVE_B)).status, 200);
+            const token = async (clave, s, q = '') => {
+                const r = await pedir('GET', `/cuevaweb/v1/${s}/token${q}`, { clave, tienda: clave });
+                assert.equal(r.status, 200, JSON.stringify(r.datos));
+                return r.datos.access_token;
+            };
+            for (const s of ['ml', 'mp']) {
+                for (const clave of [CLAVE_A, CLAVE_B]) {
+                    const { url, n } = linkConectar(clave, s);
+                    const v = await irYVolver(url, clave);
+                    assert.equal(v.datos.ok, true, JSON.stringify(v.datos));
+                    assert.equal((await pedir('POST', '/cuevaweb/v1/confirmar', { clave, tienda: clave, cuerpo: { servicio: s, n } })).status, 200);
+                }
+                // la que conectó primero sigue con un permiso que sirve
+                assert.equal(await token(CLAVE_A, s), F[s].access);
+                await db.query("UPDATE cuevaweb_conexiones SET renovada = NULL");
+                const antes = F[s].renovaciones;
+                // las dos a la vez: una sola renovación y el mismo token
+                const [a, b] = await Promise.all([token(CLAVE_A, s, '?forzar=1'), token(CLAVE_B, s, '?forzar=1')]);
+                assert.deepEqual([a, b, F[s].renovaciones], [F[s].access, F[s].access, antes + 1]);
+                // y después, la otra también puede renovar
+                await db.query("UPDATE cuevaweb_conexiones SET renovada = NULL");
+                assert.equal(await token(CLAVE_B, s, '?forzar=1'), F[s].access);
+                assert.equal(await token(CLAVE_A, s), F[s].access);
+            }
+            // Mercado Pago por vencer: una renovación para las dos
+            const antes = F.mp.renovaciones;
+            await db.query("UPDATE cuevaweb_conexiones SET vence = NOW() + INTERVAL '5 days' WHERE servicio = 'mp'");
+            await hasta(async () => F.mp.renovaciones > antes);
+            await espera(2000);
+            assert.equal(F.mp.renovaciones, antes + 1);
+            assert.equal(await token(CLAVE_B, 'mp'), F.mp.access);
+            // un aviso de pago que no dice de qué tienda es, a las dos
+            assert.equal((await avisoMp('data.id=9900401&type=payment', { type: 'payment', user_id: F.mp.usuario, data: { id: '9900401' } })).status, 200);
+            const llegaron = () => db.query("SELECT 1 FROM cuevaweb_avisos WHERE recurso = '9900401'").then((r) => r.rowCount);
+            assert.equal(await hasta(async () => (await llegaron()) === 2), true);
+            assert.equal((await pedir('POST', '/cuevaweb/v1/desconectar', { clave: CLAVE_B, tienda: CLAVE_B, cuerpo: { servicio: 'ml' } })).status, 200);
+            assert.equal(await token(CLAVE_A, 'ml', '?forzar=1'), F.ml.access);
         });
     } finally {
         await apagarCentral();
